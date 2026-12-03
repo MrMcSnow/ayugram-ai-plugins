@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "name": "AyuGram AI Plugins",
+  "description": "Experimental ChatGPT bridge for AyuGram / exteraGram.",
+  "plugins": [
+    {
+      "id": "ayugram_chatgpt",
+      "name": "AyuGram ChatGPT Bridge",
+      "version": "0.1.0",
+      "description": "Передача выбранного сообщения в ChatGPT по подтверждению. Без API-ключа и фонового чтения.",
+      "author": "ChatGPT",
+      "icon": "exteraPlugins/1",
+      "app_version": ">=12.5.1",
+      "sdk_version": ">=1.4.4.3",
+      "category": ["integrations", "tools"],
+      "file": "plugins/ayugram_chatgpt.plugin",
+      "sha256": "31cfdd0d2755cd95c059bed07caace1c3a9e0b4f5dad16b4fee3b7666b98c6d9",
+      "size": 6563
+    }
+  ]
+}
