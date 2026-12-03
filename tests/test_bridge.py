@@ -33,6 +33,7 @@ class Dialog:
 
     def set_positive_button(self, _label, callback):
         self.buttons["share"] = callback
+        self.positive_label = _label
 
     def set_neutral_button(self, _label, callback):
         self.buttons["copy"] = callback
@@ -83,10 +84,19 @@ class BridgeTests(unittest.TestCase):
         self.editor = Mock()
         self.controller = Mock()
         self.get_controller = Mock(return_value=self.controller)
+        self.settings = {}
+        self.time_zone = Mock()
+        self.time_zone.getTimeZone.side_effect = lambda name: SimpleNamespace(
+            getID=lambda: name if name in {"Europe/Berlin", "Europe/Kyiv", "GMT"} else "GMT")
+        self.date_formatter = Mock()
         modules = {
             "android.content": java_module("android.content", Intent=self.intent,
                                            ClipData=self.clip_data,
                                            Context=SimpleNamespace(CLIPBOARD_SERVICE="clipboard")),
+            "android.net": java_module("android.net", Uri=Mock()),
+            "java.text": java_module("java.text", SimpleDateFormat=self.date_formatter),
+            "java.util": java_module("java.util", Date=Mock(), Locale=SimpleNamespace(ROOT="root"),
+                                     TimeZone=self.time_zone),
             "android.os": java_module("android.os", Build=SimpleNamespace(
                 VERSION=SimpleNamespace(SDK_INT=36)), PersistableBundle=self.extras),
             "android.text": java_module("android.text", InputType=self.input),
@@ -94,7 +104,7 @@ class BridgeTests(unittest.TestCase):
             "java.lang": java_module("java.lang", String=str, Long=SimpleNamespace(valueOf=int)),
             "org.telegram.messenger": java_module("org.telegram.messenger", DialogObject=SimpleNamespace(
                 isEncryptedDialog=lambda value: value >> 62 == 1,
-                isUserDialog=lambda value: 0 < value < 2**60)),
+                isUserDialog=lambda value: 0 < value < 2**60), UserObject=Mock()),
             "org.telegram.ui.ActionBar": java_module("org.telegram.ui.ActionBar", Theme=Mock()),
             "org.telegram.ui.Components": java_module("org.telegram.ui.Components",
                                                       EditTextBoldCursor=lambda _: self.editor),
@@ -106,14 +116,20 @@ class BridgeTests(unittest.TestCase):
                                         get_messages_controller=self.get_controller),
             "ui.alert": java_module("ui.alert", AlertDialogBuilder=Dialog),
             "ui.bulletin": java_module("ui.bulletin", BulletinHelper=self.bulletin),
+            "ui.settings": java_module("ui.settings", Header=SimpleNamespace, Input=SimpleNamespace,
+                                       Selector=SimpleNamespace, Switch=SimpleNamespace,
+                                       Text=SimpleNamespace),
         }
         with patch.dict(sys.modules, modules):
             self.namespace = runpy.run_path(str(PLUGIN))
         self.bridge = self.namespace["ChatGPTBridge"]()
         self.bridge.add_menu_item = self.add
+        self.bridge.remove_menu_item = Mock(return_value=True)
+        self.bridge.get_setting = lambda key, default: self.settings.get(key, default)
         self.bridge.on_plugin_load()
-        self.owner = SimpleNamespace(message="Завтра в 10:30.\nBitte Reisepass mitbringen.", noforwards=False)
+        self.owner = SimpleNamespace(message="Завтра в 10:30.\nBitte Reisepass mitbringen.", noforwards=False, date=10, reply_to=None)
         self.message = Mock(messageOwner=self.owner, currentAccount=2)
+        self.message.getId.return_value = 42
         self.message.getDialogId.return_value = 502
         self.message.getChatId.return_value = 0
         self.message.canForwardMessage.return_value = True
@@ -129,7 +145,7 @@ class BridgeTests(unittest.TestCase):
         self.open()
         menu = Dialog.instances[-1]
         labels, choose = menu.items
-        self.assertEqual(len(labels), 4)
+        self.assertEqual(len(labels), 9)
         choose(menu, 0)
         return Dialog.instances[-1]
 
@@ -249,6 +265,135 @@ class BridgeTests(unittest.TestCase):
         self.queue.pop(0)()
         self.open()
         self.assertEqual(len(Dialog.instances), 2)
+        self.assert_no_transfer()
+
+    def select_action(self, label):
+        dialog = Dialog.instances[-1]
+        labels, choose = dialog.items
+        choose(dialog, labels.index(label))
+
+    def test_selection_formats_chronologically_and_links_selected_reply(self):
+        self.open()
+        self.select_action("Добавить в подборку")
+        earlier = Mock(messageOwner=SimpleNamespace(message="First", noforwards=False,
+                                                     date=5, reply_to=None), currentAccount=2)
+        earlier.getId.return_value = 10
+        earlier.getDialogId.return_value = 502
+        earlier.getChatId.return_value = 0
+        self.owner.reply_to = SimpleNamespace(reply_to_peer_id=None)
+        self.message.getReplyMsgId.return_value = 10
+        self.context["message"] = earlier
+        self.open()
+        self.select_action("Добавить в подборку")
+        self.open()
+        self.select_action("Добавить в подборку")
+        self.assertEqual(len(self.bridge._selection), 2)
+        self.open()
+        self.select_action("Обработать подборку (2)")
+        self.select_action("Краткое резюме")
+        prompt = self.editor.setText.call_args.args[0]
+        self.assertIn("> [#1]\n> First", prompt)
+        self.assertIn("> [#2 | ↪ #1]", prompt)
+        self.assertLess(prompt.index("> First"), prompt.index("> Завтра"))
+        self.click(Dialog.instances[-1], "cancel")
+        self.assertEqual(len(self.bridge._selection), 2)
+        self.assert_no_transfer()
+
+    def test_selection_cannot_cross_chats_and_is_cleared_on_unload(self):
+        self.open()
+        self.select_action("Добавить в подборку")
+        other = Mock(messageOwner=self.owner, currentAccount=2)
+        other.getId.return_value = 43
+        other.getDialogId.return_value = 503
+        other.getChatId.return_value = 0
+        self.context["message"] = other
+        self.open()
+        self.select_action("Добавить в подборку")
+        self.assertEqual(tuple(self.bridge._selection), (42,))
+        self.assertIn("другом чате", self.bulletin.show_error.call_args.args[0])
+        self.bridge.on_plugin_unload()
+        self.assertEqual(self.bridge._selection, {})
+
+    def test_selection_clears_after_transfer_but_rechecks_before_copying(self):
+        self.open()
+        self.select_action("Добавить в подборку")
+        self.open()
+        self.select_action("Обработать подборку (1)")
+        self.select_action("Анализ сообщения")
+        self.owner.noforwards = True
+        self.click(Dialog.instances[-1], "copy", "Edited")
+        self.assert_no_transfer()
+        self.assertFalse(self.bridge._selection)
+        self.owner.noforwards = False
+        self.open()
+        self.select_action("Добавить в подборку")
+        self.open()
+        self.select_action("Обработать подборку (1)")
+        self.select_action("Анализ сообщения")
+        self.click(Dialog.instances[-1], "copy", "Edited")
+        self.clip_data.newPlainText.assert_called_once_with("ChatGPT", "Edited")
+        self.assertFalse(self.bridge._selection)
+
+    def test_limit_preferences_and_invalid_settings(self):
+        self.settings.update(selection_size=4, custom_limit="2")
+        self.assertEqual(self.bridge.limit(), 2)
+        for identifier in (1, 2, 3):
+            self.message.getId.return_value = identifier
+            self.open()
+            self.select_action("Добавить в подборку")
+        self.assertEqual(tuple(self.bridge._selection), (1, 2))
+        self.assertIn("лимит", self.bulletin.show_error.call_args.args[0])
+        self.settings["custom_limit"] = "51"
+        self.assertEqual(self.bridge.limit(), 10)
+
+    def test_localization_action_toggles_and_control_bindings(self):
+        self.settings.update(ui_language=2, enable_summary=False, preferred=1)
+        self.bridge.refresh_menu()
+        self.assertEqual(self.add.call_args.args[0].text, "ChatGPT — verarbeiten")
+        self.open()
+        menu = Dialog.instances[-1]
+        self.assertNotIn("Zusammenfassen", menu.items[0])
+        self.select_action("Analysieren")
+        preview = Dialog.instances[-1]
+        self.assertEqual(preview.positive_label, "Kopieren")
+        self.click(preview, "share", "Entwurf")
+        self.clip_data.newPlainText.assert_called_once_with("ChatGPT", "Entwurf")
+        self.activity.startActivity.assert_not_called()
+        self.assertIn("Antwortsprache", [row.text for row in self.bridge.create_settings()])
+
+    def test_reply_language_overrides_default_and_custom_instruction_is_editable(self):
+        self.settings["answer_language"] = 2
+        self.open()
+        self.select_action("Подготовить ответ")
+        self.select_action("На украинском")
+        prompt = self.editor.setText.call_args.args[0]
+        self.assertIn("Ответь по-украински.", prompt)
+        self.assertNotIn("по-английски", prompt)
+        self.click(Dialog.instances[-1], "cancel")
+        self.open()
+        self.select_action("Собственный запрос")
+        self.click(Dialog.instances[-1], "share", "Сопоставь даты")
+        self.assertIn("Сопоставь даты", self.editor.setText.call_args.args[0])
+        self.assert_no_transfer()
+
+    def test_redaction_masks_patterns_and_omits_metadata(self):
+        self.settings.update(redact=True, date=True, sender=True)
+        self.owner.message = "Hi @sample a@example.org https://example.org +49 123 456 789"
+        self.preview()
+        prompt = self.editor.setText.call_args.args[0]
+        self.assertIn("Hi [handle] [email] [link] [phone]", prompt)
+        self.message.getSenderId.assert_not_called()
+        self.date_formatter.assert_not_called()
+
+    def test_calendar_template_and_timestamp_use_validated_zone(self):
+        self.settings.update(zone="not/a/zone", date=True,
+                             template_calendar="Use the zone {timezone}")
+        self.date_formatter.return_value.format.return_value = "1970-01-01 01:00 CET"
+        self.open()
+        self.select_action("Создать событие")
+        prompt = self.editor.setText.call_args.args[0]
+        self.assertIn("Use the zone Europe/Berlin", prompt)
+        self.assertIn("1970-01-01 01:00 CET", prompt)
         self.assert_no_transfer()
 
     def test_multiline_content_is_quoted(self):
