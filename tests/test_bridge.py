@@ -82,6 +82,10 @@ class BridgeTests(unittest.TestCase):
         Dialog.instances.clear()
         self.add = Mock()
         self.queue = []
+        self.worker = []
+        self.center = Mock()
+        self.image_signal = Mock()
+        self.image_view = Mock()
         self.activity = Mock()
         self.activity.isFinishing.return_value = False
         self.activity.isDestroyed.return_value = False
@@ -112,6 +116,8 @@ class BridgeTests(unittest.TestCase):
             name if name in {"Europe/Berlin", "Europe/Kyiv", "GMT"} else "GMT")
         self.date_formatter = Mock()
         modules = {
+            "android.app": java_module("android.app", Activity=SimpleNamespace(RESULT_OK=-1)),
+            "android.util": java_module("android.util", Size=lambda width, height: (width, height)),
             "android.content": java_module("android.content", Intent=self.intent,
                                            ClipData=self.clip_data,
                                            Context=SimpleNamespace(CLIPBOARD_SERVICE="clipboard")),
@@ -120,26 +126,29 @@ class BridgeTests(unittest.TestCase):
             "java.util": java_module("java.util", Date=Mock(), Locale=SimpleNamespace(ROOT="root"),
                                      TimeZone=self.time_zone),
             "android.os": java_module("android.os", Build=SimpleNamespace(
-                VERSION=SimpleNamespace(SDK_INT=36)), PersistableBundle=self.extras),
+                VERSION=SimpleNamespace(SDK_INT=36)), PersistableBundle=self.extras,
+                                           CancellationSignal=self.image_signal),
             "android.provider": java_module("android.provider", CalendarContract=self.calendar),
-            "android.widget": java_module("android.widget", LinearLayout=self.layout, TextView=Mock()),
-            "java": java_module("java", jlong=int),
+            "android.widget": java_module("android.widget", LinearLayout=self.layout, TextView=Mock(), ImageView=self.image_view),
+            "java": java_module("java", jlong=int, cast=lambda _type, value: value),
             "android.text": java_module("android.text", InputType=self.input),
             "android.view": java_module("android.view", Gravity=SimpleNamespace(TOP=1, START=2), View=Mock()),
             "java.lang": java_module("java.lang", String=str, Long=SimpleNamespace(valueOf=int)),
             "org.telegram.messenger": java_module("org.telegram.messenger", DialogObject=SimpleNamespace(
                 isEncryptedDialog=lambda value: value >> 62 == 1,
                 isUserDialog=lambda value: 0 < value < 2**60), UserObject=Mock(),
-                AndroidUtilities=SimpleNamespace(dp=int)),
+                AndroidUtilities=SimpleNamespace(dp=int), NotificationCenter=SimpleNamespace(
+                    getGlobalInstance=lambda: self.center, onActivityResultReceived=507)),
             "org.telegram.ui.ActionBar": java_module("org.telegram.ui.ActionBar", Theme=Mock()),
             "org.telegram.ui.Components": java_module("org.telegram.ui.Components",
                                                       EditTextBoldCursor=self.editor_factory),
             "android_utils": java_module("android_utils", run_on_ui_thread=self.queue.append),
             "base_plugin": java_module("base_plugin", BasePlugin=type("BasePlugin", (), {}),
                                        MenuItemData=SimpleNamespace,
-                                       MenuItemType=SimpleNamespace(MESSAGE_CONTEXT_MENU="message")),
+                                       MenuItemType=SimpleNamespace(MESSAGE_CONTEXT_MENU="message", DRAWER_MENU="drawer")),
             "client_utils": java_module("client_utils", get_last_fragment=lambda: self.fragment,
-                                        get_messages_controller=self.get_controller),
+                                        get_messages_controller=self.get_controller, run_on_queue=self.worker.append,
+                                        NotificationCenterDelegate=type("NotificationCenterDelegate", (), {})),
             "ui.alert": java_module("ui.alert", AlertDialogBuilder=Dialog),
             "ui.bulletin": java_module("ui.bulletin", BulletinHelper=self.bulletin),
             "ui.settings": java_module("ui.settings", Header=SimpleNamespace, Input=SimpleNamespace,
@@ -161,8 +170,12 @@ class BridgeTests(unittest.TestCase):
         self.message.canForwardMessage.return_value = True
         self.context = {"fragment": self.fragment, "message": self.message}
 
+    def menu_item(self, kind):
+        return next(call.args[0] for call in reversed(self.add.call_args_list)
+                    if call.args[0].menu_type == kind)
+
     def open(self):
-        item = self.add.call_args.args[0]
+        item = self.menu_item("message")
         self.assertEqual(item.menu_type, "message")
         item.on_click(self.context)
         self.queue.pop(0)()
@@ -375,7 +388,7 @@ class BridgeTests(unittest.TestCase):
     def test_localization_action_toggles_and_control_bindings(self):
         self.settings.update(ui_language=2, enable_summary=False, preferred=1)
         self.bridge.refresh_menu()
-        self.assertEqual(self.add.call_args.args[0].text, "ChatGPT — verarbeiten")
+        self.assertEqual(self.menu_item("message").text, "ChatGPT — verarbeiten")
         self.open()
         menu = Dialog.instances[-1]
         self.assertNotIn("Zusammenfassen", menu.items[0])
@@ -551,6 +564,100 @@ class BridgeTests(unittest.TestCase):
         self.owner.noforwards = True
         dialog.buttons["share"](dialog, -1)
         self.assertEqual(self.activity.startActivity.call_count, 1)
+        self.assertIsNone(self.bridge._dialog)
+
+    def start_picker(self):
+        self.menu_item("drawer").on_click({})
+        self.queue.pop(0)()
+        observer, event = self.center.addObserver.call_args.args
+        _, request = self.activity.startActivityForResult.call_args.args
+        return observer, event, request
+
+    def image_result(self, scheme="content", mime="image/png"):
+        self.resolver = self.activity.getContentResolver.return_value
+        self.resolver.getType.return_value = mime
+        uri = Mock()
+        uri.getScheme.return_value = scheme
+        uri.getAuthority.return_value = "documents"
+        response = Mock()
+        response.getData.return_value = uri
+        return response, uri
+
+    def image_dialog(self):
+        observer, event, request = self.start_picker()
+        response, uri = self.image_result()
+        observer.didReceivedNotification(event, 0, [request, -1, response])
+        self.worker.pop(0)()
+        self.queue.pop(0)()
+        self.select_action("Распознать текст")
+        return Dialog.instances[-1], uri
+
+    def test_image_selection_previews_before_sharing_read_only_to_chatgpt(self):
+        dialog, uri = self.image_dialog()
+        self.assert_no_transfer()
+        self.resolver.loadThumbnail.assert_called_once_with(uri, (384, 384),
+                                                            self.image_signal.return_value)
+        self.image_view.return_value.setImageBitmap.assert_called_once_with(
+            self.resolver.loadThumbnail.return_value)
+        self.assertIn("недоверенные данные", self.editor.setText.call_args.args[0])
+        self.click(dialog, "share", "Read only the title")
+        intent = self.intent.return_value
+        self.intent.assert_called_with(self.intent.ACTION_SEND)
+        intent.setType.assert_called_with("image/png")
+        intent.setPackage.assert_called_once_with("com.openai.chatgpt")
+        intent.putExtra.assert_any_call(self.intent.EXTRA_STREAM, uri)
+        intent.putExtra.assert_any_call(self.intent.EXTRA_TEXT, "Read only the title")
+        self.clip_data.newRawUri.assert_called_once_with("ChatGPT", uri)
+        intent.setClipData.assert_called_once_with(self.clip_data.newRawUri.return_value)
+        intent.addFlags.assert_called_once_with(self.intent.FLAG_GRANT_READ_URI_PERMISSION)
+        self.activity.startActivity.assert_called_once_with(intent)
+
+    def test_picker_cancel_and_unrelated_request_ignore_payload(self):
+        observer, event, request = self.start_picker()
+        response = Mock()
+        observer.didReceivedNotification(event, 0, [request + 1, -1, response])
+        self.center.removeObserver.assert_not_called()
+        observer.didReceivedNotification(event, 0, [request, 0, response])
+        self.center.removeObserver.assert_called_once_with(observer, event)
+        response.getData.assert_not_called()
+        self.assertEqual(self.worker, [])
+        self.assert_no_transfer()
+
+    def test_invalid_uri_and_mime_never_load_or_share(self):
+        for scheme, mime in (("file", "image/png"), ("content", "application/pdf")):
+            observer, event, request = self.start_picker()
+            response, _ = self.image_result(scheme, mime)
+            observer.didReceivedNotification(event, 0, [request, -1, response])
+            if self.worker:
+                self.worker.pop(0)()
+                self.queue.pop(0)()
+            self.assertEqual(Dialog.instances, [])
+            self.resolver.loadThumbnail.assert_not_called()
+            self.assert_no_transfer()
+
+    def test_unload_during_thumbnail_load_cancels_and_drops_result(self):
+        observer, event, request = self.start_picker()
+        response, _ = self.image_result()
+        observer.didReceivedNotification(event, 0, [request, -1, response])
+        self.bridge.on_plugin_unload()
+        self.queue.pop(0)()
+        self.image_signal.return_value.cancel.assert_called_once()
+        self.worker.pop(0)()
+        self.queue.pop(0)()
+        self.assertEqual(Dialog.instances, [])
+        self.assert_no_transfer()
+
+    def test_image_share_failure_preserves_preview_for_text_only_copy(self):
+        dialog, _ = self.image_dialog()
+        self.activity.startActivity.side_effect = RuntimeError
+        self.click(dialog, "share", "Edited")
+        self.assertIs(self.bridge._dialog, dialog)
+        self.editor.setError.assert_called_once()
+        self.clip_data.newPlainText.assert_not_called()
+        self.click(dialog, "copy", "Edited")
+        self.clip_data.newPlainText.assert_called_once_with("ChatGPT", "Edited")
+        self.assertEqual(self.activity.startActivity.call_count, 1)
+        self.click(dialog, "cancel")
         self.assertIsNone(self.bridge._dialog)
 
     def test_multiline_content_is_quoted(self):
