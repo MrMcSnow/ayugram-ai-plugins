@@ -7,9 +7,9 @@
     {
       "id": "ayugram_chatgpt",
       "name": "AyuGram ChatGPT Bridge",
-      "description": "Передача выбранных сообщений в ChatGPT по подтверждению. Без API-ключа и фонового чтения.",
+      "description": "Передача выбранных сообщений и изображений в ChatGPT по подтверждению. Без API-ключа и фонового чтения.",
       "author": "ChatGPT",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "icon": "exteraPlugins/1",
       "app_version": ">=12.5.1",
       "sdk_version": ">=1.4.4.3",
@@ -18,8 +18,8 @@
         "tools"
       ],
       "file": "plugins/ayugram_chatgpt.plugin",
-      "sha256": "488cd0abf81287b5163c5b153f69227087ebbf95826c68499cf666961a9da881",
-      "size": 44876
+      "sha256": "908453076c07c6faa622fb04b695af348925230692bd9ca22ace79a5e1b22c25",
+      "size": 55517
     }
   ]
 }
