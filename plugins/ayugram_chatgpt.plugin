@@ -1,14 +1,18 @@
 import re
+from datetime import date, datetime, timedelta, timezone
 
 from android.content import ClipData, Context, Intent
 from android.net import Uri
 from android.os import Build, PersistableBundle
+from android.provider import CalendarContract
 from android.text import InputType
-from android.view import Gravity
+from android.view import Gravity, View
+from android.widget import LinearLayout, TextView
+from java import jlong
 from java.lang import Long, String
 from java.text import SimpleDateFormat
 from java.util import Date, Locale, TimeZone
-from org.telegram.messenger import DialogObject, UserObject
+from org.telegram.messenger import AndroidUtilities, DialogObject, UserObject
 from org.telegram.ui.ActionBar import Theme
 from org.telegram.ui.Components import EditTextBoldCursor
 
@@ -23,7 +27,7 @@ __id__ = "ayugram_chatgpt"
 __name__ = "AyuGram ChatGPT Bridge"
 __description__ = "Передача выбранных сообщений в ChatGPT по подтверждению. Без API-ключа и фонового чтения."
 __author__ = "ChatGPT"
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=12.5.1"
 __sdk_version__ = ">=1.4.4.3"
@@ -81,6 +85,24 @@ UI = {
     "about": ("О плагине", "About", "Über das Plugin"),
     "changes": ("Журнал изменений", "Change log", "Änderungsprotokoll"),
     "link_error": ("Не удалось открыть GitHub.", "Could not open GitHub.", "GitHub konnte nicht geöffnet werden."),
+    "calendar_chatgpt": ("Извлечь данные в ChatGPT", "Extract details in ChatGPT", "Details in ChatGPT ermitteln"),
+    "calendar_android": ("Черновик в Android Calendar", "Draft in Android Calendar", "Entwurf im Android-Kalender"),
+    "calendar_consent": ("Часовой пояс: {zone}. Проверьте поля и согласие участников. Формат даты и времени: YYYY-MM-DD HH:MM. Сохранение и напоминания настраиваются в календаре.",
+                         "Time zone: {zone}. Review fields and participant consent. Format: YYYY-MM-DD HH:MM. Save the draft and set reminders in Calendar.",
+                         "Zeitzone: {zone}. Prüfe die Felder und die Einwilligung. Format: YYYY-MM-DD HH:MM. Speichern und Erinnerungen erfolgen im Kalender."),
+    "calendar_title": ("Название", "Title", "Titel"),
+    "calendar_start": ("Начало · YYYY-MM-DD HH:MM", "Starts · YYYY-MM-DD HH:MM", "Beginn · YYYY-MM-DD HH:MM"),
+    "calendar_end": ("Окончание · YYYY-MM-DD HH:MM", "Ends · YYYY-MM-DD HH:MM", "Ende · YYYY-MM-DD HH:MM"),
+    "calendar_location": ("Адрес", "Location", "Ort"),
+    "calendar_description": ("Описание и документы", "Description and documents", "Beschreibung und Unterlagen"),
+    "calendar_open": ("Открыть календарь", "Open calendar", "Kalender öffnen"),
+    "calendar_invalid": ("Уточните дату и время. Время при смене часового пояса может отсутствовать или быть указано неоднозначно.",
+                         "Enter an unambiguous date and time. Clock changes can skip or repeat local times.",
+                         "Gib ein eindeutiges Datum und eine Uhrzeit ein. Bei der Zeitumstellung können Uhrzeiten entfallen oder doppelt vorkommen."),
+    "calendar_order": ("Окончание должно быть позже начала.", "End must be later than start.", "Das Ende muss nach dem Beginn liegen."),
+    "calendar_error": ("Android Calendar не открыл черновик. Проверьте, установлен ли календарь.", "Android Calendar did not open the draft. Check that a calendar is installed.",
+                       "Android-Kalender konnte den Entwurf nicht öffnen. Prüfe, ob eine Kalender-App installiert ist."),
+    "calendar_hint": ("Локальная подсказка к дате: {day}", "Local date suggestion: {day}", "Lokaler Datumsvorschlag: {day}"),
     "disabled": ("Включите хотя бы одно действие в настройках.", "Enable at least one action in settings.", "Aktiviere mindestens eine Aktion in den Einstellungen."),
 }
 
@@ -91,11 +113,16 @@ MODES = {
     "calendar": (("Создать событие", "Plan an event", "Termin planen"),
                  "Извлеки название, дату, начало и окончание, адрес, участников, описание, документы "
                  "и напоминания. Часовой пояс по умолчанию {timezone}. Уточни недостающие данные "
-                 "и дату исходного сообщения, если от неё зависит относительная дата. "
+                 "и дату исходного сообщения, если от неё зависит относительная дата. Локальная подсказка к дате "
+                 "вычислена от времени исходного сообщения, но её нужно проверить по контексту. "
+                 "Не угадывай год, время окончания, адрес или список участников. "
                  "Создавай событие в Google Calendar только после моего явного подтверждения в ChatGPT."),
     "tasks": (("Извлечь задачи", "Extract tasks", "Aufgaben extrahieren"),
-              "Извлеки задачи, сроки, ответственных, приоритеты, документы, ожидаемые ответы и следующие действия. "
-              "Отметь отсутствующие данные и ничего не додумывай."),
+              "Составь таблицу: задача, срок и часовой пояс, ответственный, явно указанный приоритет, "
+              "нужные документы, ожидаемый ответ, следующее действие. Раздели обязательства и предложения. "
+              "Для каждой задачи укажи фрагмент-источник или номер сообщения. Пометь неизвестные поля. "
+              "Проверь локальную подсказку к дате по контексту. Если срок относительный и точная дата неясна, попроси уточнить. "
+              "Не назначай задачи автоматически."),
     "translate": (("Перевести сообщение", "Translate", "Übersetzen"),
                   "Переведи цитату, сохраняя смысл и тон. Если язык перевода не указан, сначала уточни его."),
     "explain": (("Объяснить содержание", "Explain", "Erklären"), "Объясни содержание простыми словами и поясни термины."),
@@ -171,6 +198,120 @@ def sender_name(message):
         chat = controller.getChat(Long.valueOf(-sender_id))
         return str(chat.title or "") if chat is not None else ""
     return ""
+
+
+RELATIVE_DAYS = (
+    (0, r"сегодня|heute|today"),
+    (1, r"завтра|(?<!am )(?<!heute )(?<!gestern )(?<!jeden )(?<!guten )(?<!zum )morgen|tomorrow"),
+    (2, r"послезавтра|übermorgen|day after tomorrow"),
+    (7, r"через\s+неделю|in\s+einer\s+woche|in\s+a\s+week"),
+)
+NEXT_MONDAY = r"в\s+следующий\s+понедельник|nächsten\s+montag|next\s+monday"
+RELATIVE_PATTERN = re.compile(
+    r"(?<!\w)(?:" + "|".join(f"(?P<day{days}>{pattern})" for days, pattern in
+                             sorted(RELATIVE_DAYS, reverse=True))
+    + rf"|(?P<monday>{NEXT_MONDAY}))(?!\w)", re.IGNORECASE)
+NUMERIC_DATE = re.compile(
+    r"(?<![\w.])(?:(?P<iso>\d{4}-\d{2}-\d{2})|(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?)(?![\w.]\d|\d)")
+MONTH_NAMES = (
+    "января januar january", "февраля februar february", "марта märz march",
+    "апреля april", "мая mai may", "июня juni june", "июля juli july",
+    "августа august", "сентября september", "октября oktober october",
+    "ноября november", "декабря dezember december",
+)
+MONTHS = {name: index for index, names in enumerate(MONTH_NAMES, 1) for name in names.split()}
+NAMED_DATE = re.compile(
+    r"(?<!\w)(\d{1,2})\.?\s+(" + "|".join(MONTHS)
+    + r")(?:\s+(\d{4}))?(?!\w)", re.IGNORECASE)
+CLOCK = r"(?:[01]?\d|2[0-3]):[0-5]\d"
+CLOCK_PATTERN = re.compile(rf"(?<![\w\d:]){CLOCK}(?![\w\d:])")
+EXPLICIT_CLOCK_ZONE = re.compile(
+    r"(?<!\w)(?:UTC|GMT|CET|CEST|MEZ|MESZ|EET|EEST|PST|PDT|EST|EDT)(?!\w)"
+    r"|(?<=\d)[+-]\d{2}:?\d{2}", re.IGNORECASE)
+CLOCK_RANGE = re.compile(rf"\s*(?:[-–—]|\b(?:до|bis|to)\b)\s*", re.IGNORECASE)
+EVENT_INPUT = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}")
+HOUR_MS = 3_600_000
+
+
+def event_date(text, anchor):
+    # Unknown, invalid and conflicting dates all require explicit confirmation.
+    text = REDACTIONS[0][0].sub(" ", text)
+    dates = set()
+    for match in RELATIVE_PATTERN.finditer(text):
+        if anchor is None:
+            dates.add(None)
+        else:
+            days = (7 - anchor.weekday() if match.lastgroup == "monday"
+                    else int(match.lastgroup[3:]))
+            dates.add(anchor + timedelta(days=days))
+    for match in NUMERIC_DATE.finditer(text):
+        iso, day, month, year = match.groups()
+        try:
+            dates.add(date.fromisoformat(iso) if iso else
+                      date(int(year), int(month), int(day)) if year else None)
+        except ValueError:
+            dates.add(None)
+    for match in NAMED_DATE.finditer(text):
+        day, month, year = match.groups()
+        try:
+            dates.add(date(int(year), MONTHS[month.lower()], int(day)) if year else None)
+        except ValueError:
+            dates.add(None)
+    return next(iter(dates)) if len(dates) == 1 else None
+
+
+def message_date(seconds, zone):
+    if seconds <= 0:
+        return None
+    local_seconds = seconds + int(zone.getOffset(jlong(seconds * 1000))) / 1000
+    return datetime.fromtimestamp(local_seconds, timezone.utc).date()
+
+
+def event_suggestion(body, seconds, zone):
+    body = REDACTIONS[0][0].sub(" ", body)
+    day = event_date(body, message_date(seconds, zone))
+    if day is None:
+        return "", ""
+    if EXPLICIT_CLOCK_ZONE.search(body):
+        return f"{day.isoformat()} ", ""
+    matches = list(CLOCK_PATTERN.finditer(body))
+    times = list(dict.fromkeys(match[0].zfill(5) for match in matches))
+    prefix = f"{day.isoformat()} "
+    if len(times) == 1:
+        return prefix + times[0], ""
+    if (len(matches) == 2 and len(times) == 2 and times[0] < times[1]
+            and CLOCK_RANGE.fullmatch(body[matches[0].end():matches[1].start()])):
+        return prefix + times[0], prefix + times[1]
+    return prefix, ""
+
+
+def event_epoch(value, zone):
+    """Return one valid instant, rejecting gaps and overlaps at clock changes."""
+    if not EVENT_INPUT.fullmatch(value):
+        raise ValueError("Invalid calendar format")
+    wall = datetime.strptime(value, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+    wall_ms = int(wall.timestamp()) * 1000
+    offsets = {int(zone.getOffset(jlong(wall_ms + hours * HOUR_MS))) for hours in (-36, 0, 36)}
+    candidates = [wall_ms - offset for offset in offsets
+                  if zone.getOffset(jlong(wall_ms - offset)) == offset]
+    if len(candidates) != 1:
+        raise ValueError("Nonexistent or ambiguous calendar time")
+    return candidates[0]
+
+
+def open_calendar_draft(activity, zone, begin, end, title, location, description):
+    events = CalendarContract.Events
+    intent = Intent(Intent.ACTION_INSERT)
+    intent.setData(events.CONTENT_URI)
+    intent.putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, jlong(begin))
+    intent.putExtra(CalendarContract.EXTRA_EVENT_END_TIME, jlong(end))
+    intent.putExtra(events.TITLE, String(title))
+    intent.putExtra(events.EVENT_TIMEZONE, String(str(zone.getID())))
+    if location:
+        intent.putExtra(events.EVENT_LOCATION, String(location))
+    if description:
+        intent.putExtra(events.DESCRIPTION, String(description))
+    activity.startActivity(intent)
 
 
 def within_limit(text):
@@ -439,14 +580,20 @@ class ChatGPTBridge(BasePlugin):
             if response and not explicit_language:
                 verb = "Переведи" if mode == "translate" else "Ответь"
                 instruction += f"\n{verb} {response}."
-            body = self.format_sources(sources)
+            body = self.format_sources(sources, resolve_dates=mode in ("calendar", "tasks"))
             if not body:
                 BulletinHelper.show_error(self.tr("empty"), fragment)
                 return
             self.preview(activity, fragment, make_prompt(instruction, body, self.locale()),
                          session, sources, collection)
 
-        if mode == "custom":
+        if mode == "calendar":
+            self.choose(activity, fragment, MODES[mode][0][self.locale()], [
+                (self.tr("calendar_chatgpt"), proceed),
+                (self.tr("calendar_android"), lambda: self.calendar_editor(
+                    activity, fragment, sources, session, collection)),
+            ], session)
+        elif mode == "custom":
             self.ask_instruction(activity, fragment, MODES[mode][0][self.locale()], proceed, session)
         elif mode == "reply":
             options = [
@@ -462,7 +609,7 @@ class ChatGPTBridge(BasePlugin):
         else:
             proceed()
 
-    def format_sources(self, sources):
+    def format_sources(self, sources, resolve_dates=False):
         def sort_key(source):
             return int(source[0].messageOwner.date), source_id(source)
 
@@ -475,6 +622,7 @@ class ChatGPTBridge(BasePlugin):
             formatter = SimpleDateFormat("yyyy-MM-dd HH:mm z", Locale.ROOT)
             formatter.setTimeZone(self.zone())
 
+        zone = self.zone() if resolve_dates else None
         parts = []
         for source in ordered:
             message = source[0]
@@ -497,8 +645,93 @@ class ChatGPTBridge(BasePlugin):
                     metadata.append(name)
             if masking:
                 body = redact_text(body)
+            if zone is not None:
+                day = event_date(body, message_date(int(owner.date), zone))
+                if day is not None:
+                    metadata.append(self.tr("calendar_hint", day=f"{day.isoformat()} ({zone.getID()})"))
             parts.append(("[{}]\n".format(" | ".join(metadata)) if metadata else "") + body)
         return "\n\n".join(parts)
+
+    def calendar_editor(self, activity, fragment, sources, session, collection):
+        if not checked(sources):
+            if collection:
+                self._selection.clear()
+            BulletinHelper.show_error(self.tr("protected"), fragment)
+            return
+
+        zone = self.zone()
+        begin = end = ""
+        if len(sources) == 1:
+            owner = sources[0][0].messageOwner
+            begin, end = event_suggestion(str(owner.message or ""), int(owner.date), zone)
+
+        layout = LinearLayout(activity)
+        layout.setOrientation(LinearLayout.VERTICAL)
+        margin = AndroidUtilities.dp(16)
+        layout.setPadding(margin, 0, margin, 0)
+        fields = {}
+        for key, value in (("title", ""), ("start", begin), ("end", end),
+                           ("location", ""), ("description", "")):
+            label = TextView(activity)
+            label.setText(String(self.tr(f"calendar_{key}")))
+            label.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+            label.setTextSize(14)
+            layout.addView(label)
+            editor = self.new_editor(activity, value)
+            if key != "description":
+                editor.setSingleLine(True)
+            editor.setSelection(len(value))
+            editor.setId(View.generateViewId())
+            label.setLabelFor(editor.getId())
+            fields[key] = editor
+            layout.addView(editor)
+
+        def open_draft(builder, _):
+            if self._session is not session or self._dialog is not builder:
+                return
+            if not checked(sources):
+                if collection:
+                    self._selection.clear()
+                builder.dismiss()
+                BulletinHelper.show_error(self.tr("protected"), fragment)
+                return
+
+            values = {key: str(field.getText().toString()).strip() for key, field in fields.items()}
+            if not values["title"] or not within_limit("\n".join(values.values())):
+                fields["title"].setError(String(self.tr("invalid")))
+                fields["title"].requestFocus()
+                return
+            times = {}
+            for key in ("start", "end"):
+                try:
+                    times[key] = event_epoch(values[key], zone)
+                except ValueError:
+                    fields[key].setError(String(self.tr("calendar_invalid")))
+                    fields[key].requestFocus()
+                    return
+            if times["end"] <= times["start"]:
+                fields["end"].setError(String(self.tr("calendar_order")))
+                fields["end"].requestFocus()
+                return
+
+            try:
+                open_calendar_draft(activity, zone, times["start"], times["end"], values["title"],
+                                    values["location"], values["description"])
+            except Exception:
+                fields["title"].setError(String(self.tr("calendar_error")))
+                fields["title"].requestFocus()
+                return
+            if collection:
+                self._selection.clear()
+            builder.dismiss()
+
+        dialog = AlertDialogBuilder(activity)
+        dialog.set_title(self.tr("calendar_android"))
+        dialog.set_message(self.tr("calendar_consent", zone=str(zone.getID())))
+        dialog.set_view(layout)
+        dialog.set_positive_button(self.tr("calendar_open"), open_draft)
+        dialog.set_negative_button(self.tr("cancel"), lambda builder, _: builder.dismiss())
+        self.show(dialog, keep_open=True)
 
     def new_editor(self, activity, text):
         editor = EditTextBoldCursor(activity)
